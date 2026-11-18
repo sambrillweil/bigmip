@@ -799,3 +799,47 @@ def test_app_batch(tmp_path, tk_root, monkeypatch):
     app.set_image(paths[0])
     assert app.proc is not None and "batch output" in app.log.get("1.0", "end")
     app.proc = None
+
+
+def test_batch_luts_by_channel_name(tmp_path, tk_root, monkeypatch):
+    """Colors, contrast and gamma given by channel name fit every image of a batch; an image without that channel
+    gets a note, not a failure. In the app they are copied from the open image's Make MIP settings."""
+    from bigmip import gui
+    from bigmip.colors import per_channel
+    assert per_channel("405=blue,2=red", ["405_a", "488_b"]) == {0: "blue", 1: "red"}
+    assert per_channel("auto,,100-500", ["a", "b", "c"]) == {0: "auto", 2: "100-500"}
+    with pytest.raises(ValueError):
+        per_channel("638=gray", ["405_a"])
+    assert per_channel("638=gray", ["405_a"], strict=False) == {}
+    d = _batch_folder(tmp_path)
+    a, t = str(d / "a.ims"), str(d / "t.ome.tif")                     # channels 405_ch.. and 405_test..
+    with pytest.raises(SystemExit) as e:                                # one image: a missing channel is an error
+        main([a, "--colors", "638=gray", "--skip-notes"])
+    assert "no channel matches '638'" in str(e.value.code)
+    main([a, t, "--colors", "405=magenta,488=#00ffff,638=gray", "--ranges", "488=100-500,561=auto",
+          "--gamma", "561=0.5", "--workers", "1", "--skip-notes", "--rgb"])           # a batch: 638 just noted
+    for img, stem in ((a, "a"), (t, "t.ome")):
+        arr, md, _ = _read_composite(os.path.join(d, f"{stem}_bigmip_output", f"{stem}_MIP.tif"))
+        assert tuple(md["LUTs"][0][:, -1]) == (255, 0, 255) and tuple(md["LUTs"][1][:, -1]) == (0, 255, 255)
+        assert md["Ranges"][2:4] == (100.0, 500.0)                   # the same contrast in both images
+    monkeypatch.setattr(gui.messagebox, "showinfo", lambda *x, **k: None)
+    app = gui.App(tk_root, a)
+    app.chan_rows[1]["color"] = "#00ffff"                               # set in the Make MIP tab
+    app.chan_rows[1]["mode"].set("custom")
+    app.chan_rows[1]["lo"].set("100")
+    app.chan_rows[1]["hi"].set("500")
+    app.chan_rows[2]["gamma"].set("0.7")
+    app.batch_add([a, t])
+    app.batch_lut_from_open()
+    assert [x["key"] for x in app.b_chans] == ["405", "488", "561"] and app.b_lut.get() == "same"
+    args = app.batch_args()
+    cols = args[args.index("--colors") + 1]
+    assert cols.startswith("405=#") and "488=#00ffff" in cols and args[args.index("--ranges") + 1] == "488=100-500"
+    assert args[args.index("--gamma") + 1] == "561=0.7"
+    app.b_chans[0]["mode"].set("fixed")                                 # fixed without numbers: caught before starting
+    app.b_chans[0]["lo"].set("")
+    assert "needs a low and a high" in app._batch_lut_problem()
+    app.b_lut.set("own")
+    assert "--colors" not in app.batch_args() and app._batch_lut_problem() is None
+    app.batch_lut_from_first()                                          # from the stored settings of the 1st image
+    assert app.b_lut.get() == "same" and app.b_chans[2]["mode"].get() in ("from file", "auto")

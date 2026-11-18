@@ -85,26 +85,38 @@ def color_from_ome(value, bgr=False):
     return (r / 255, g / 255, b / 255)
 
 
-def parse_color_list(text, names):
-    """'--colors' option: either a comma list in channel order ('blue,green,red,magenta') or assignments by channel
-    number or name prefix ('1=blue,4=gray' or '405=blue,638=gray'). Returns {channel index: rgb}."""
-    out = {}
-    items = [s for s in text.split(",") if s.strip()]
+def per_channel(text, names, what="colors", strict=True):
+    """A per-channel option (--colors, --ranges, --gamma): either a comma list in channel order ('blue,green,red') or
+    assignments by channel number or by the start of the channel name ('1=blue,4=gray' or '405=blue,638=gray'), so
+    the same settings fit every image with the same channels. Returns {channel index: value text}. A name that
+    matches no channel is an error, or (strict=False, in a batch) skipped with a note."""
+    items = [s.strip() for s in text.split(",")]
     if all("=" not in s for s in items):
-        for i, s in enumerate(items):
-            out[i] = parse_color(s)
-        return out
+        return {i: s for i, s in enumerate(items) if s}
+    out = {}
     for s in items:
-        key, col = (p.strip() for p in s.split("=", 1))
+        if not s:
+            continue
+        if "=" not in s:
+            raise ValueError(f"--{what}: give either a list in channel order or CHANNEL=VALUE items, not both "
+                             f"('{text}')")
+        key, val = (p.strip() for p in s.split("=", 1))
         if key.isdigit() and 1 <= int(key) <= len(names):      # small number = channel number (1-based)
             hits = [int(key) - 1]
         else:                                                    # otherwise = start of the channel name, e.g. 405
             hits = [i for i, n in enumerate(names) if n.lower().startswith(key.lower())]
         if not hits:
-            raise ValueError(f"--colors: no channel matches '{key}' (channels: {names})")
+            if strict:
+                raise ValueError(f"--{what}: no channel matches '{key}' (channels: {names})")
+            print(f"  note: --{what}: this image has no channel '{key}' (it has {', '.join(names)})")
         for i in hits:
-            out[i] = parse_color(col)
+            out[i] = val
     return out
+
+
+def parse_color_list(text, names, strict=True):
+    """'--colors' option (see per_channel). Returns {channel index: rgb}."""
+    return {i: parse_color(v) for i, v in per_channel(text, names, "colors", strict).items()}
 
 
 def imagej_lut(rgb):

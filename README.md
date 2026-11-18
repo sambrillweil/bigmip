@@ -242,12 +242,22 @@ MIPs of many images in one go, e.g. a whole imaging day, overnight. No image nee
    Double-click an image to open it in the other tabs.
 2. Under **For every image**, choose the sizes, pictures and scale bar, as in the Make MIP tab. **Skip images that
    already have a MIP** (on by default) lets you add a whole folder and only make the missing ones.
-3. Click **Make MIPs**. bigmip says how many it will make and how many have no notes, then starts.
+3. Under **Colors and contrast (LUTs)**, choose:
+   - **Each image's own** (default): the colors and contrast stored in each file (red channels red, far red
+     magenta). The contrast then differs from image to image.
+   - **The same for every image**: one row per channel, with color, contrast and gamma. **Copy from the open image**
+     takes what you set in the Make MIP tab; **Take from the first image in the list** starts from what that file
+     stored. Channels are matched by the start of their name (the laser line, e.g. `405`, `638`), so every image with
+     that channel gets the row's settings; an image without it just gets a note. Contrast **fixed** gives every image
+     the same display range, so their pictures (and how Fiji opens them) can be compared. **auto** is each image's
+     own range, **from file** the range the microscope software saved. The MIP TIFFs keep the raw values either way,
+     and gamma changes only the pictures.
+4. Click **Make MIPs**. bigmip says how many it will make and how many have no notes, then starts.
 
 The images are done **one after the other**: each MIP already reads its file in parallel, so doing two at once would
-not be faster. Each image is projected whole (all planes, full resolution) with its own channels, colors and contrast
-(as stored in the file) and its own notes, into its own output folder, and its metadata report is remade. For
-different settings per image (planes, channels, contrast), use the Make MIP tab.
+not be faster. Each image is projected whole (all planes, all channels, full resolution) with its own notes, into
+its own output folder, and its metadata report is remade. For different planes or channels per image, use the Make
+MIP tab.
 
 While it runs, the list shows each image's status and the bar shows "image 3 of 12". You can keep working in the
 other tabs (fill in notes, open images); only one run happens at a time, so Make MIP waits until the batch is done.
@@ -298,7 +308,7 @@ quotes. On Windows, Shift + right-click a file and choose "Copy as path".
 |---|---|
 | `py -m bigmip FILE --info` | Show what's in the file (instant). |
 | `py -m bigmip FILE` | Make the MIP. |
-| `py -m bigmip FOLDER` | Batch: a MIP of every image in the folder, one after the other. Also several files, or wildcards (`"D:\data\*_63X_*.ims"`); `--recursive` includes subfolders; `--skip-done` skips images that already have a MIP; `--list FILE.txt` reads one image or folder per line. The other options apply to every image. |
+| `py -m bigmip FOLDER` | Batch: a MIP of every image in the folder, one after the other. Also several files, or wildcards (`"D:\data\*_63X_*.ims"`); `--recursive` includes subfolders; `--skip-done` skips images that already have a MIP; `--list FILE.txt` reads one image or folder per line. The other options apply to every image; give colors, contrast and gamma by channel name so they fit every image, e.g. `--colors "405=blue,638=magenta" --ranges "561=100-800,638=auto" --gamma "638=0.7"`. |
 | `py -m bigmip.notes FILE` | Open the notes form for FILE. `--check` lists entries that look unusual; `--show` prints the notes; `--text` uses a plain-text form instead of the window. |
 | `py -m bigmip.metadata FILE` | Remake the metadata report by hand (the other commands make it automatically). A folder or several files: a report for each. |
 | `py -m bigmip.rename FILE NEW_NAME` | Rename FILE and everything made from it. Or `--replace 25X 63X` (wildcards allowed, e.g. `"D:\data\*25X*.ims"`), and `--undo` to reverse. |

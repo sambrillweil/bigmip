@@ -670,6 +670,30 @@ class App:
         self.batch_meta_btn.pack(side="left", padx=8)
         ttk.Button(go, text="Open batch log", command=self.batch_open_log).pack(side="left", padx=8)
 
+        lut = ttk.LabelFrame(f, text="Colors and contrast (LUTs)", padding=8, style="Section.TLabelframe")
+        lut.pack(side="bottom", fill="x", pady=(6, 0))
+        self.b_lut = tk.StringVar(value="own")
+        r = ttk.Frame(lut)
+        r.pack(fill="x")
+        ttk.Radiobutton(r, text="Each image's own: colors and contrast as stored in the file (red channels red, far red "
+                                "magenta)", variable=self.b_lut, value="own", command=self._batch_lut_mode
+                        ).pack(side="left")
+        r = ttk.Frame(lut)
+        r.pack(fill="x", pady=(2, 0))
+        ttk.Radiobutton(r, text="The same for every image, per channel:", variable=self.b_lut, value="same",
+                        command=self._batch_lut_mode).pack(side="left")
+        ttk.Button(r, text="Copy from the open image", command=self.batch_lut_from_open).pack(side="left", padx=(8, 4))
+        ttk.Button(r, text="Take from the first image in the list", command=self.batch_lut_from_first
+                   ).pack(side="left", padx=4)
+        self.b_chan_box = ttk.Frame(lut)
+        self.b_chan_box.pack(fill="x", pady=(4, 0))
+        self.b_chans = []
+        ttk.Label(lut, text="Matched in every image by the start of the channel name (e.g. 405, 638). Contrast 'fixed' "
+                            "= the same range in every image (pictures compare); 'auto' = each image's own; 'from file' "
+                            "= what the microscope software saved. The TIFFs keep the raw values; gamma changes only "
+                            "the pictures.",
+                  style="Hint.TLabel", wraplength=1000, justify="left").pack(anchor="w", pady=(4, 0))
+
         opts = ttk.LabelFrame(f, text="For every image", padding=8, style="Section.TLabelframe")
         opts.pack(side="bottom", fill="x", pady=(6, 0))
         r1 = ttk.Frame(opts)
@@ -700,10 +724,9 @@ class App:
         self.b_workers = tk.StringVar(value=str(max(1, min(8, (os.cpu_count() or 2) - 2))))
         ttk.Spinbox(r3, from_=1, to=max(1, os.cpu_count() or 1), width=5, textvariable=self.b_workers
                     ).pack(side="left", padx=6)
-        ttk.Label(opts, text="Each image is projected whole (all planes, full resolution) with its own channels, colors "
-                             "and contrast (as stored in the file) and its own notes, into its own output folder. One "
-                             "image after the other; an image that fails is listed and the others go on. Each "
-                             "image's metadata report is remade too. You can keep working in the other tabs meanwhile.",
+        ttk.Label(opts, text="All planes and channels at full resolution, with each image's notes, into its own output "
+                             "folder (report remade). One image after the other; a failed one is listed and the rest go "
+                             "on. The other tabs stay usable meanwhile.",
                   style="Hint.TLabel", wraplength=1000, justify="left").pack(anchor="w", pady=(4, 0))
 
         cols = (("file", "image", 330), ("folder", "folder", 300), ("size", "GB", 60), ("notes", "notes", 80),
@@ -723,6 +746,106 @@ class App:
         self.b_tree.tag_configure("skipped", foreground=GRAY)
         self.b_tree.bind("<Double-1>", lambda e: self.b_tree.focus() and self.set_image(self.b_tree.focus()))
         self._batch_count()
+
+    # LUTs for the batch: one row per channel, matched in every image by the start of the channel name
+    @staticmethod
+    def channel_key(name):
+        """'405_DAPI_CF40_Zyla' -> '405' (the laser line); a name without one is used whole."""
+        import re
+        m = re.match(r"\d+", name.strip())
+        return m.group(0) if m else name.strip()
+
+    def _batch_lut_rows(self, rows):
+        for w in self.b_chan_box.winfo_children():
+            w.destroy()
+        self.b_chans = []
+        if not rows:
+            return
+        keys = [self.channel_key(r["name"]) for r in rows]
+        hdr = ttk.Frame(self.b_chan_box)
+        hdr.pack(fill="x")
+        for text, w in (("channel (name starts with)", 34), ("color", 8), ("contrast", 12), ("low", 7), ("high", 7),
+                        ("gamma", 8)):
+            ttk.Label(hdr, text=text, style="Hint.TLabel", width=w).pack(side="left", padx=3)
+        for r, key in zip(rows, keys):
+            if keys.count(key) > 1:              # two channels on one laser line: match each by its whole name
+                key = r["name"]
+            d = {"key": key, "color": r["color"], "mode": tk.StringVar(value=r["mode"]), "lo": tk.StringVar(value=r["lo"]),
+                 "hi": tk.StringVar(value=r["hi"]), "gamma": tk.StringVar(value=r["gamma"])}
+            row = ttk.Frame(self.b_chan_box)
+            row.pack(fill="x", pady=1)
+            ttk.Label(row, text=f"{key}" + (f"   ({r['name']})" if r["name"] != key else ""), width=34
+                      ).pack(side="left", padx=3)
+            btn = tk.Button(row, width=6, relief="solid", borderwidth=1, background=d["color"],
+                            activebackground=d["color"])
+            btn.configure(command=lambda d=d, b=btn: self.pick_color(d, b))
+            btn.pack(side="left", padx=(3, 10))
+            ttk.Combobox(row, textvariable=d["mode"], values=["from file", "auto", "fixed"], state="readonly",
+                         width=10).pack(side="left", padx=3)
+            for k in ("lo", "hi"):
+                ttk.Entry(row, textvariable=d[k], width=8).pack(side="left", padx=3)
+            ttk.Entry(row, textvariable=d["gamma"], width=6).pack(side="left", padx=3)
+            self.b_chans.append(d)
+
+    def batch_lut_from_open(self):
+        """The Make MIP tab's colors, contrast and gamma of the open image, for every image of the batch."""
+        if not (getattr(self, "image", None) and self.meta and self.chan_rows):
+            messagebox.showinfo("bigmip", "Open an image first (its settings in the Make MIP tab are copied).",
+                                parent=self.root)
+            return
+        rows = []
+        for i, d in enumerate(self.chan_rows):
+            mode = d["mode"].get()
+            rows.append(dict(name=self.meta["names"][i], color=d["color"], mode="fixed" if mode == "custom" else mode,
+                             lo=d["lo"].get(), hi=d["hi"].get(), gamma=d["gamma"].get().strip() or "1"))
+        self.b_lut.set("same")
+        self._batch_lut_rows(rows)
+
+    def batch_lut_from_first(self):
+        """The colors and contrast stored in the first image of the list, as a starting point."""
+        paths = list(self.batch_items.values())
+        if not paths:
+            messagebox.showinfo("bigmip", "Add images first.", parent=self.root)
+            return
+        from .readers import open_stack
+        try:
+            st = open_stack(paths[0])
+            m = st.meta
+            st.close()
+        except Exception as e:                   # noqa: BLE001
+            messagebox.showerror("bigmip", f"Could not read {os.path.basename(paths[0])}:\n{e}", parent=self.root)
+            return
+        rows = [dict(name=n, color=hexcolor(m["colors"][c] or (1, 1, 1)), mode="from file" if m["ranges"][c] else "auto",
+                     lo=f"{m['ranges'][c][0]:g}" if m["ranges"][c] else "", hi=f"{m['ranges'][c][1]:g}"
+                     if m["ranges"][c] else "", gamma="1") for c, n in enumerate(m["names"])]
+        self.b_lut.set("same")
+        self._batch_lut_rows(rows)
+
+    def _batch_lut_mode(self):
+        if self.b_lut.get() == "same" and not self.b_chans:
+            if getattr(self, "image", None) and self.chan_rows:
+                self.batch_lut_from_open()
+            elif self.batch_items:
+                self.batch_lut_from_first()
+
+    def _batch_lut_problem(self):
+        if self.b_lut.get() != "same":
+            return None
+        if not self.b_chans:
+            return "Set the channels' colors and contrast first (Copy from the open image, or Take from the first image)."
+        for d in self.b_chans:
+            if d["mode"].get() == "fixed":
+                try:
+                    lo, hi = float(d["lo"].get()), float(d["hi"].get())
+                except ValueError:
+                    return f"Channel {d['key']}: 'fixed' contrast needs a low and a high number."
+                if hi <= lo:
+                    return f"Channel {d['key']}: the high value must be above the low value."
+            try:
+                float(d["gamma"].get() or 1)
+            except ValueError:
+                return f"Channel {d['key']}: gamma must be a number (1 = none)."
+        return None
 
     @staticmethod
     def _notes_word(image):
@@ -816,6 +939,17 @@ class App:
             a.append("--skip-notes")
         if self.b_skip.get():
             a.append("--skip-done")
+        if self.b_lut.get() == "same" and self.b_chans:      # by channel name, so they fit every image
+            a += ["--colors", ",".join(f"{d['key']}={d['color']}" for d in self.b_chans)]
+            rng = [f"{d['key']}=" + ("auto" if d["mode"].get() == "auto" else
+                                     f"{d['lo'].get().strip()}-{d['hi'].get().strip()}")
+                   for d in self.b_chans if d["mode"].get() != "from file"]
+            if rng:
+                a += ["--ranges", ",".join(rng)]
+            gam = [f"{d['key']}={d['gamma'].get().strip()}" for d in self.b_chans
+                   if d["gamma"].get().strip() not in ("", "1", "1.0")]
+            if gam:
+                a += ["--gamma", ",".join(gam)]
         a += ["--workers", self.b_workers.get().strip() or "1"]
         return a
 
@@ -842,6 +976,10 @@ class App:
             messagebox.showinfo("bigmip", "Tick at least one size to write (full size, or a smaller copy).",
                                 parent=self.root)
             return
+        problem = self._batch_lut_problem()
+        if problem:
+            messagebox.showinfo("bigmip", problem, parent=self.root)
+            return
         paths = self._batch_ready()
         if not paths:
             return
@@ -854,6 +992,10 @@ class App:
             return
         msg = f"Make MIPs of {len(todo)} image(s), one after the other"
         msg += f", skipping {len(have)} that already have one." if have else "."
+        if self.b_lut.get() == "same":
+            fixed = [d["key"] for d in self.b_chans if d["mode"].get() == "fixed"]
+            msg += ("\n\nThe same colors for every image" + (f", and the same contrast for channel(s) "
+                                                              f"{', '.join(fixed)}." if fixed else "."))
         if no_notes and self.b_notes.get():
             msg += (f"\n\n{len(no_notes)} of them have no or few histology notes (optional, but their MIPs then "
                     "carry no record of the staining).")

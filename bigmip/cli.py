@@ -57,10 +57,14 @@ def build_parser():
                    help="project only planes FIRST..LAST (1-based, inclusive). Default: all planes")
     p.add_argument("--channels", help="keep only these channels, 1-based, e.g. '1,3,4'. Default: all")
     p.add_argument("--colors", help="recolor channels: a list in channel order ('blue,green,red,magenta') or "
-                                    "assignments ('1=blue,4=gray' or '405=cyan'). Names: red green blue cyan magenta "
-                                    "yellow orange gray, or hex like #ff8000. Default: the colors stored in the file")
-    p.add_argument("--ranges", help="display range per channel in channel order, 'auto' or 'LOW-HIGH', e.g. "
-                                    "'auto,100-800,auto'. Default: from the file if stored, else auto")
+                                    "assignments ('1=blue,4=gray' or '405=cyan', by channel number or the start of "
+                                    "its name). Names: red green blue cyan magenta yellow orange gray, or hex like "
+                                    "#ff8000. Default: the colors stored in the file (red channels red, far red "
+                                    "magenta)")
+    p.add_argument("--ranges", help="display range per channel, 'auto', 'file' or 'LOW-HIGH': a list in channel order "
+                                    "('auto,100-800,auto') or assignments ('561=100-800,638=auto'). Default: from the "
+                                    "file if stored, else auto. A batch with LOW-HIGH gives every image the same "
+                                    "range, so their pictures compare")
     p.add_argument("--auto-ranges", action="store_true",
                    help="ignore display ranges stored in the file and compute them from the projection")
     p.add_argument("--downsample", type=int, nargs="*", default=[], metavar="K",
@@ -77,7 +81,8 @@ def build_parser():
                    help="do not write the full-size MIP: only the smaller copies (--downsample, still made from the "
                         "full-resolution projection) and the pictures, which then come from the largest copy")
     p.add_argument("--rgb", action="store_true", help="also write a flattened RGB TIFF + PNG (for slides / figures)")
-    p.add_argument("--gamma", help="per-channel gamma for --rgb/preview, e.g. '1,1,0.7,1' (<1 brightens dim parts)")
+    p.add_argument("--gamma", help="per-channel gamma for --rgb/preview, e.g. '1,1,0.7,1' or '638=0.7' (<1 brightens "
+                                   "dim parts)")
     p.add_argument("--scalebar", type=float, default=0, metavar="UM",
                    help="draw a scale bar of this many microns on the RGB/preview images")
     p.add_argument("--no-preview", action="store_true", help="skip the small preview PNG")
@@ -173,6 +178,10 @@ def fmt_px(p):
     return f"{p:.4g} um" if p else "unknown"
 
 
+def _strict(a):
+    return not getattr(a, "batch", False)      # in a batch, a channel name an image lacks is skipped with a note
+
+
 def display_ranges(a, m, chans, stack):
     """Display range per output channel: from the file, else automatic; --auto-ranges / --ranges override."""
     ranges = []
@@ -180,19 +189,38 @@ def display_ranges(a, m, chans, stack):
         r = None if a.auto_ranges else m["ranges"][c]
         ranges.append(r or auto_range(stack[i]))
     if a.ranges:
-        items = [s.strip() for s in a.ranges.split(",")]
-        for i, s in enumerate(items[:len(chans)]):
-            if s and s.lower() != "auto":
-                lo, hi = (float(v) for v in s.split("-", 1))
-                ranges[i] = (lo, hi)
-            elif s.lower() == "auto":
+        from .colors import per_channel
+        try:
+            given = per_channel(a.ranges, [m["names"][c] for c in chans], "ranges", _strict(a))
+        except ValueError as e:
+            sys.exit(str(e))
+        for i, s in given.items():
+            if i >= len(chans):
+                continue
+            if s.lower() == "auto":
                 ranges[i] = auto_range(stack[i])
+            elif s.lower() in ("file", "from file"):
+                ranges[i] = m["ranges"][chans[i]] or ranges[i]
+            else:
+                try:
+                    lo, hi = (float(v) for v in s.split("-", 1))
+                except ValueError:
+                    sys.exit(f"--ranges: '{s}' is not 'auto', 'file' or LOW-HIGH (e.g. 100-800)")
+                ranges[i] = (lo, hi)
     return ranges
 
 
-def gamma_list(a, n):
-    gammas = [float(v) for v in a.gamma.split(",")] if a.gamma else [1.0] * n
-    return (gammas + [1.0] * n)[:n]
+def gamma_list(a, names):
+    gammas = [1.0] * len(names)
+    if a.gamma:
+        from .colors import per_channel
+        try:
+            for i, v in per_channel(a.gamma, names, "gamma", _strict(a)).items():
+                if i < len(gammas):
+                    gammas[i] = float(v)
+        except ValueError as e:
+            sys.exit(f"--gamma: {e}" if "--gamma" not in str(e) else str(e))
+    return gammas
 
 
 def nice_bar(width_um):
@@ -232,7 +260,7 @@ def make_zooms(a, path, st, m, chans, names, colors, z0, z1, notes, notes_path):
     stem = os.path.splitext(os.path.basename(path))[0]
     labels = channel_labels(notes, names) if notes else names
     info = summary_text(notes) if notes else None
-    gammas = gamma_list(a, len(chans))
+    gammas = gamma_list(a, names)
     boxes = parse_zooms(a.zoom)
     jpath = os.path.join(outdir, f"{stem}_zoom_boxes.json")
     try:
@@ -335,6 +363,7 @@ def run_many(a, items):
         sys.exit("no images to process")
     if a.zoom:
         sys.exit("--zoom regions belong to one image: give a single file")
+    a.batch = True                  # per-channel settings by name: an image without that channel gets a note
     if a.info:
         for p in paths:
             print(f"\n{p}")
@@ -414,7 +443,11 @@ def run_one(a, file):
     cycle = [(0, 0, 1), (0, 1, 0), (1, 0, 0), (1, 0, 1), (0, 1, 1), (1, 1, 0), (1, 1, 1)]
     colors = [m["colors"][c] or cycle[i % len(cycle)] for i, c in enumerate(chans)]
     if a.colors:
-        for i, col in parse_color_list(a.colors, names).items():
+        try:
+            given = parse_color_list(a.colors, names, _strict(a))
+        except ValueError as e:
+            sys.exit(str(e))
+        for i, col in given.items():
             if not 0 <= i < len(chans):
                 sys.exit(f"--colors: channel {i + 1} not in the output (it has {len(chans)})")
             colors[i] = col
@@ -455,7 +488,7 @@ def run_one(a, file):
               "to a local disk first, or mark the folder 'Available offline' in Google Drive -- later runs are then "
               "several times faster.")
 
-    ranges, gammas = display_ranges(a, m, chans, proj), gamma_list(a, len(chans))
+    ranges, gammas = display_ranges(a, m, chans, proj), gamma_list(a, names)
 
     # ---- write
     stem = os.path.splitext(os.path.basename(path))[0]
