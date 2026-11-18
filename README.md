@@ -15,6 +15,7 @@ It also keeps your records together:
   image's output folder, whenever bigmip does anything with the image.
 - **Rename:** rename an image and every file made from it in one step, e.g. when the file name has the wrong
   objective in it.
+- **Batch:** MIPs (or metadata reports) of a whole folder of images in one go, e.g. overnight.
 
 Everything runs in **one window** (the bigmip app), or from the command line. It is plain Python: you need only
 Python, a few free Python packages, and Fiji to look at the results.
@@ -230,6 +231,34 @@ A file can't be renamed while another program has it open (Fiji, Imaris, a MIP t
 Drive still uploading it). bigmip then says which file and stops; close it and click **Rename** again (or **Undo
 last rename** to put back what was already renamed).
 
+### Tab 6: Batch
+![Batch](docs/app_batch.png)
+
+MIPs of many images in one go, e.g. a whole imaging day, overnight. No image needs to be open.
+
+1. **Add folder...** (tick **with its subfolders** to include those) or **Add images...**. The list shows each
+   image's size, whether it has histology notes, and whether it already has a MIP (in its output folder, or in the
+   shared `bigmip_output` folder older versions used). MIPs and other files bigmip made are never added.
+   Double-click an image to open it in the other tabs.
+2. Under **For every image**, choose the sizes, pictures and scale bar, as in the Make MIP tab. **Skip images that
+   already have a MIP** (on by default) lets you add a whole folder and only make the missing ones.
+3. Click **Make MIPs**. bigmip says how many it will make and how many have no notes, then starts.
+
+The images are done **one after the other**: each MIP already reads its file in parallel, so doing two at once would
+not be faster. Each image is projected whole (all planes, full resolution) with its own channels, colors and contrast
+(as stored in the file) and its own notes, into its own output folder, and its metadata report is remade. For
+different settings per image (planes, channels, contrast), use the Make MIP tab.
+
+While it runs, the list shows each image's status and the bar shows "image 3 of 12". You can keep working in the
+other tabs (fill in notes, open images); only one run happens at a time, so Make MIP waits until the batch is done.
+**Stop** ends the batch; the image being made is left unfinished, and the next batch (with Skip on) carries on from
+there. An image that fails (a damaged file, say) is marked **FAILED** and the others go on.
+
+A batch log, `bigmip_batch_mip_DATE_TIME.csv`, is written next to the images (**Open batch log**): one row per image
+with done / skipped / failed, the time it took, and the problem if any.
+
+**Metadata reports only** makes the report of every image in the list, without MIPs.
+
 ---
 
 ## 3. What it reads and writes
@@ -240,8 +269,8 @@ last rename** to put back what was already renamed).
   one time point.
 
 **Output** goes to a folder of its own for each image, `NAME_bigmip_output`, next to the image, unless you choose
-another. Nothing is ever
-overwritten: if a file already exists, a new one is written with `_2`, `_3`, ...
+another. MIPs are never overwritten: if a file already exists, a new one is written with `_2`, `_3`, ... (The
+metadata report is the exception: it is remade in place, so it always matches the current notes.)
 
 | File | What it is |
 |---|---|
@@ -251,6 +280,9 @@ overwritten: if a file already exists, a new one is written with `_2`, `_3`, ...
 | `NAME_MIP_preview.png` | A small picture for a quick look. |
 | `NAME_zoom_LABEL….tif` / `.png` | Zoomed full-resolution regions from the Zoom tab (`--zoom`), with the distance from the ONH in the name when one is marked; `NAME_zoom_boxes.json` lists them. |
 | `NAME_histology.toml` | A copy of the notes the MIP was made with. |
+| `NAME_metadata.md` / `.json`, `NAME_acquisition_settings.csv` | The metadata report (tab 4), remade after every action. |
+
+A batch also writes its log, `bigmip_batch_mip_DATE_TIME.csv`, next to the images.
 
 Next to the image, bigmip also keeps the notes (`NAME_histology.toml`), their change log
 (`NAME_histology_changes.csv`) and its copy of the last logged notes (`NAME_histology_lastlogged.toml`).
@@ -266,8 +298,9 @@ quotes. On Windows, Shift + right-click a file and choose "Copy as path".
 |---|---|
 | `py -m bigmip FILE --info` | Show what's in the file (instant). |
 | `py -m bigmip FILE` | Make the MIP. |
+| `py -m bigmip FOLDER` | Batch: a MIP of every image in the folder, one after the other. Also several files, or wildcards (`"D:\data\*_63X_*.ims"`); `--recursive` includes subfolders; `--skip-done` skips images that already have a MIP; `--list FILE.txt` reads one image or folder per line. The other options apply to every image. |
 | `py -m bigmip.notes FILE` | Open the notes form for FILE. `--check` lists entries that look unusual; `--show` prints the notes; `--text` uses a plain-text form instead of the window. |
-| `py -m bigmip.metadata FILE` | Remake the metadata report by hand (the other commands make it automatically). |
+| `py -m bigmip.metadata FILE` | Remake the metadata report by hand (the other commands make it automatically). A folder or several files: a report for each. |
 | `py -m bigmip.rename FILE NEW_NAME` | Rename FILE and everything made from it. Or `--replace 25X 63X` (wildcards allowed, e.g. `"D:\data\*25X*.ims"`), and `--undo` to reverse. |
 | `py -m bigmip.gui [FILE]` | Open the app. |
 

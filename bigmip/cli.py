@@ -1,4 +1,5 @@
 """Command line:  bigmip FILE [options]      (or:  python -m bigmip FILE [options])
+Batch:         bigmip FOLDER | FILE FILE ... | "D:\\data\\*.ims" [options]   (one image after the other)
 
 Run  bigmip --help  for all options. See README.md for a walk-through.
 """
@@ -24,6 +25,13 @@ EXAMPLES = """examples:
   bigmip "D:\\data\\stack.ims" --z 10 30                         only planes 10..30
   bigmip "D:\\data\\stack.ims" --colors blue,green,red,magenta --downsample 2 4
   bigmip "D:\\data\\stack.tif" --colors "405=gray,638=magenta" --ranges "auto,auto,100-600,auto" --rgb --scalebar 50
+
+batch (many images, one after the other; each in its own output folder, with its own notes and report):
+  bigmip "D:\\data\\10262026"                                every image in the folder
+  bigmip "D:\\data\\10262026" --skip-done                    only images without a MIP yet
+  bigmip "D:\\data" --recursive --skip-done --downsample 2     the folder and its subfolders
+  bigmip "D:\\data\\*_63X_*.ims" --no-full --downsample 4      wildcards
+  bigmip --list images.txt                                    one image (or folder) per line
 """
 
 
@@ -32,7 +40,14 @@ def build_parser():
         prog="bigmip", formatter_class=argparse.RawDescriptionHelpFormatter, epilog=EXAMPLES,
         description="Max-intensity projection of a large .ims or TIFF stack, keeping pixel size, channel names and "
                     "channel colors. Output: a Fiji-ready composite TIFF (one channel per color).")
-    p.add_argument("file", help="input .ims or .tif/.tiff (OME-TIFF, ImageJ TIFF)")
+    p.add_argument("files", nargs="*", metavar="FILE",
+                   help="input .ims or .tif/.tiff (OME-TIFF, ImageJ TIFF). Several files, a folder (every image in it) "
+                        "or a wildcard make a batch: the images are done one after the other, each with its own "
+                        "channels, colors, contrast and notes, into its own output folder")
+    p.add_argument("--list", metavar="TXT", help="batch: a text file with one image, folder or wildcard per line")
+    p.add_argument("--recursive", action="store_true", help="batch: also the images in subfolders of a folder")
+    p.add_argument("--skip-done", action="store_true",
+                   help="batch: skip images that already have a MIP in their output folder")
     p.add_argument("-o", "--outdir", help="output folder (default: NAME_bigmip_output next to the input, one per "
                                           "image)")
     p.add_argument("--info", action="store_true", help="only print what is in the file, write nothing")
@@ -294,11 +309,55 @@ def make_zooms(a, path, st, m, chans, names, colors, z0, z1, notes, notes_path):
 
 def main(argv=None):
     a = build_parser().parse_args(argv)
-    path = os.path.abspath(a.file)
-    if not os.path.exists(path):
-        sys.exit(f"file not found: {path}")
     if a.no_full and not any(k > 1 for k in a.downsample):
         sys.exit("--no-full writes only the smaller copies: add at least one, e.g. --downsample 4")
+    items = list(a.files)
+    if a.list:
+        from .batch import read_list
+        try:
+            items += read_list(a.list)
+        except OSError as e:
+            sys.exit(f"--list: {e}")
+    if not items:
+        sys.exit("give the image (or a folder / several images for a batch):  bigmip FILE")
+    if len(items) == 1 and not os.path.isdir(items[0]) and not any(ch in items[0] for ch in "*?[") and not a.list:
+        return run_one(a, items[0])
+    return run_many(a, items)
+
+
+def run_many(a, items):
+    """A batch: every image in turn, with the same options; a failed image is logged and the batch goes on."""
+    from .batch import expand_inputs, mip_files, run_batch
+    paths, problems = expand_inputs(items, a.recursive)
+    for pr in problems:
+        print(f"note: {pr}")
+    if not paths:
+        sys.exit("no images to process")
+    if a.zoom:
+        sys.exit("--zoom regions belong to one image: give a single file")
+    if a.info:
+        for p in paths:
+            print(f"\n{p}")
+            try:
+                run_one(a, p)
+            except SystemExit as e:
+                print(f"  {e.code}")
+        return
+    if a.skip_done:
+        skip = lambda p: (f"already has a MIP ({os.path.basename(mip_files(p, a.outdir)[0])})"  # noqa: E731
+                          if mip_files(p, a.outdir) else None)
+    else:
+        skip = None
+    counts, _ = run_batch(paths, lambda p: run_one(a, p), "MIP", skip=skip, log_folder=a.outdir)
+    if counts["failed"]:
+        sys.exit(1)
+
+
+def run_one(a, file):
+    """One image: the MIP (or the zoomed regions with --zoom), with its notes and metadata report."""
+    path = os.path.abspath(file)
+    if not os.path.exists(path):
+        sys.exit(f"file not found: {path}")
     t_start = time.time()
     step(f"reading the file header: {path}")
     st = open_stack(path, a.level)

@@ -1,6 +1,6 @@
 """bigmip app: one window for everything -- pick an image, fill in its histology notes, make the MIP, make the
-metadata report, rename files. The metadata report (with the notes) is remade in the image's output folder after every
-action: notes saved, MIP or zoom made, renamed.
+metadata report, rename files; and the Batch tab: MIPs or reports of many images in one go. The metadata report (with
+the notes) is remade in the image's output folder after every action: notes saved, MIP or zoom made, renamed.
 
   py -m bigmip.gui [IMAGE]          (or double-click start_bigmip.bat / start_bigmip.command)
 
@@ -18,6 +18,7 @@ import tkinter as tk
 from tkinter import colorchooser, filedialog, messagebox, ttk
 
 from .notes import OUTSIDE, changes_path, check, completeness, find_notes, load, notes_path_for, track
+from .batch import expand_inputs, mip_files
 from .metadata import report_path
 from .notes_gui import (GREEN, GRAY, ORANGE, RED, NotesForm, ScrollFrame, _dpi_aware, apply_style, open_path,
                         report_in_background)
@@ -150,16 +151,19 @@ class App:
         self.tab_zoom = ttk.Frame(self.nb, padding=(8, 6))
         self.tab_meta = ttk.Frame(self.nb, padding=8)
         self.tab_rename = ttk.Frame(self.nb, padding=8)
+        self.tab_batch = ttk.Frame(self.nb, padding=8)
         self.nb.add(self.tab_notes, text="1  Histology notes")
         self.nb.add(self.tab_mip, text="2  Make MIP")
         self.nb.add(self.tab_zoom, text="3  Zoom")
         self.nb.add(self.tab_meta, text="4  Metadata report")
         self.nb.add(self.tab_rename, text="5  Rename")
+        self.nb.add(self.tab_batch, text="6  Batch")
         ttk.Label(self.tab_notes, text="Choose an image first.", style="Sub.TLabel").pack(pady=40)
         self._build_mip()
         self._build_zoom()
         self._build_meta()
         self._build_rename()
+        self._build_batch()
         self.nb.bind("<<NotebookTabChanged>>", lambda e: self._zoom_tab_shown())
 
         logf = ttk.Frame(pw)
@@ -639,6 +643,268 @@ class App:
         self.rn_tree.column("new", width=420)
         self.rn_tree.pack(fill="both", expand=True, pady=6)
 
+    # ---------------------------------------------------------------- batch tab
+    def _build_batch(self):
+        """MIPs (or metadata reports) of many images in one go: one image after the other (each MIP already reads in
+        parallel), each with its own channels, colors, contrast and notes, into its own output folder."""
+        f = self.tab_batch
+        self.batch_items, self.batch_pos, self.batch_log = {}, None, None     # normcase(path) -> tree item
+        top = ttk.Frame(f)
+        top.pack(fill="x")
+        ttk.Button(top, text="Add folder...", command=self.batch_add_folder).pack(side="left")
+        self.b_recursive = tk.BooleanVar(value=False)
+        ttk.Checkbutton(top, text="with its subfolders", variable=self.b_recursive).pack(side="left", padx=(6, 16))
+        ttk.Button(top, text="Add images...", command=self.batch_add_files).pack(side="left")
+        ttk.Button(top, text="Remove selected", command=self.batch_remove).pack(side="left", padx=(16, 4))
+        ttk.Button(top, text="Clear", command=self.batch_clear).pack(side="left", padx=4)
+        self.b_count = ttk.Label(top, text="", style="Hint.TLabel")
+        self.b_count.pack(side="right")
+
+        go = ttk.Frame(f)
+        go.pack(side="bottom", fill="x", pady=(6, 0))
+        self.batch_btn = ttk.Button(go, text="Make MIPs", style="Big.TButton", command=self.batch_start)
+        self.batch_btn.pack(side="left")
+        self.batch_stop_btn = ttk.Button(go, text="Stop", command=self.stop, state="disabled")
+        self.batch_stop_btn.pack(side="left", padx=8)
+        self.batch_meta_btn = ttk.Button(go, text="Metadata reports only", command=self.batch_reports)
+        self.batch_meta_btn.pack(side="left", padx=8)
+        ttk.Button(go, text="Open batch log", command=self.batch_open_log).pack(side="left", padx=8)
+
+        opts = ttk.LabelFrame(f, text="For every image", padding=8, style="Section.TLabelframe")
+        opts.pack(side="bottom", fill="x", pady=(6, 0))
+        r1 = ttk.Frame(opts)
+        r1.pack(fill="x", pady=2)
+        ttk.Label(r1, text="Sizes to write:").pack(side="left")
+        self.b_full = tk.BooleanVar(value=True)
+        ttk.Checkbutton(r1, text="full size", variable=self.b_full).pack(side="left", padx=6)
+        self.b_ds = {k: tk.BooleanVar(value=(k == 2)) for k in (2, 4, 8)}
+        for k, v in self.b_ds.items():
+            ttk.Checkbutton(r1, text=f"{k}x smaller", variable=v).pack(side="left", padx=6)
+        self.b_prev = tk.BooleanVar(value=True)
+        ttk.Checkbutton(r1, text="small preview picture", variable=self.b_prev).pack(side="left", padx=(18, 0))
+        r2 = ttk.Frame(opts)
+        r2.pack(fill="x", pady=2)
+        self.b_rgb = tk.BooleanVar(value=False)
+        ttk.Checkbutton(r2, text="Color picture for slides (RGB TIFF + PNG)", variable=self.b_rgb).pack(side="left")
+        ttk.Label(r2, text="   scale bar (um, 0 = none)").pack(side="left")
+        self.b_bar = tk.StringVar(value="0")
+        ttk.Entry(r2, textvariable=self.b_bar, width=7).pack(side="left", padx=6)
+        self.b_notes = tk.BooleanVar(value=True)
+        ttk.Checkbutton(r2, text="Include the histology notes", variable=self.b_notes).pack(side="left",
+                                                                                            padx=(18, 0))
+        r3 = ttk.Frame(opts)
+        r3.pack(fill="x", pady=2)
+        self.b_skip = tk.BooleanVar(value=True)
+        ttk.Checkbutton(r3, text="Skip images that already have a MIP", variable=self.b_skip).pack(side="left")
+        ttk.Label(r3, text="   parallel workers (.ims)").pack(side="left")
+        self.b_workers = tk.StringVar(value=str(max(1, min(8, (os.cpu_count() or 2) - 2))))
+        ttk.Spinbox(r3, from_=1, to=max(1, os.cpu_count() or 1), width=5, textvariable=self.b_workers
+                    ).pack(side="left", padx=6)
+        ttk.Label(opts, text="Each image is projected whole (all planes, full resolution) with its own channels, colors "
+                             "and contrast (as stored in the file) and its own notes, into its own output folder. One "
+                             "image after the other; an image that fails is listed and the others go on. Each "
+                             "image's metadata report is remade too. You can keep working in the other tabs meanwhile.",
+                  style="Hint.TLabel", wraplength=1000, justify="left").pack(anchor="w", pady=(4, 0))
+
+        cols = (("file", "image", 330), ("folder", "folder", 300), ("size", "GB", 60), ("notes", "notes", 80),
+                ("mip", "MIP", 60), ("status", "status", 170))
+        holder = ttk.Frame(f)
+        holder.pack(fill="both", expand=True, pady=(6, 0))
+        self.b_tree = ttk.Treeview(holder, columns=[c[0] for c in cols], show="headings", selectmode="extended")
+        for key, title, w in cols:
+            self.b_tree.heading(key, text=title)
+            self.b_tree.column(key, width=w, anchor="w" if key in ("file", "folder", "status") else "center")
+        sb = ttk.Scrollbar(holder, orient="vertical", command=self.b_tree.yview)
+        self.b_tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.b_tree.pack(fill="both", expand=True)
+        self.b_tree.tag_configure("failed", foreground=RED)
+        self.b_tree.tag_configure("done", foreground=GREEN)
+        self.b_tree.tag_configure("skipped", foreground=GRAY)
+        self.b_tree.bind("<Double-1>", lambda e: self.b_tree.focus() and self.set_image(self.b_tree.focus()))
+        self._batch_count()
+
+    @staticmethod
+    def _notes_word(image):
+        """The image's notes in one word, for the batch list (no change log written)."""
+        p = find_notes(image)
+        if not p:
+            return "none"
+        try:
+            return {"ok": "yes", "sparse": "sparse"}.get(completeness(load(p))[0], "none")
+        except SystemExit:
+            return "unreadable"
+
+    def batch_add(self, paths):
+        for p in paths:
+            k = os.path.normcase(os.path.abspath(p))
+            if k in self.batch_items:
+                continue
+            try:
+                gb = f"{os.path.getsize(p) / 1e9:.1f}"
+            except OSError:
+                gb = "?"
+            self.b_tree.insert("", "end", iid=p, values=(os.path.basename(p), os.path.dirname(p), gb,
+                                                          self._notes_word(p), "yes" if mip_files(p) else "", ""))
+            self.batch_items[k] = p
+        self._batch_count()
+
+    def _batch_count(self):
+        paths = list(self.batch_items.values())
+        n_mip = sum(1 for p in paths if self.b_tree.set(p, "mip") == "yes")
+        self.b_count.configure(text=f"{len(paths)} image(s)" + (f", {n_mip} with a MIP already" if n_mip else "")
+                               if paths else "Add a folder or images.")
+
+    def batch_add_folder(self):
+        d = filedialog.askdirectory(parent=self.root, title="Folder with images",
+                                    initialdir=self.settings.get("last_dir") or os.path.expanduser("~"))
+        if not d:
+            return
+        self.root.configure(cursor="watch")
+        self.root.update()
+        paths, problems = expand_inputs([d], self.b_recursive.get())
+        self.root.configure(cursor="")
+        if problems and not paths:
+            messagebox.showinfo("bigmip", "\n".join(problems), parent=self.root)
+        self.batch_add(paths)
+
+    def batch_add_files(self):
+        ps = filedialog.askopenfilenames(parent=self.root, title="Images",
+                                         initialdir=self.settings.get("last_dir") or os.path.expanduser("~"),
+                                         filetypes=[("Images", "*.ims *.tif *.tiff"), ("All files", "*.*")])
+        self.batch_add([os.path.abspath(p) for p in ps])
+
+    def batch_remove(self):
+        if self.proc and self.what.startswith("Batch"):
+            return
+        for it in self.b_tree.selection():
+            self.b_tree.delete(it)
+            self.batch_items.pop(os.path.normcase(os.path.abspath(it)), None)
+        self._batch_count()
+
+    def batch_clear(self):
+        if self.proc and self.what.startswith("Batch"):
+            return
+        self.b_tree.delete(*self.b_tree.get_children())
+        self.batch_items.clear()
+        self._batch_count()
+
+    def batch_args(self):
+        """The command for the batch: the images, then the options from 'For every image'."""
+        a = list(self.batch_items.values())
+        if sum(len(x) + 3 for x in a) > 20000:       # a very long list goes in a file (Windows command-line limit)
+            import tempfile
+            lst = os.path.join(tempfile.gettempdir(), "bigmip_batch_list.txt")
+            with open(lst, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(a) + "\n")
+            a = ["--list", lst]
+        ks = [str(k) for k, v in self.b_ds.items() if v.get()]
+        if ks:
+            a += ["--downsample"] + ks
+        if not self.b_full.get():
+            a.append("--no-full")
+        if self.b_rgb.get():
+            a.append("--rgb")
+        try:
+            if float(self.b_bar.get() or 0) > 0:
+                a += ["--scalebar", self.b_bar.get().strip()]
+        except ValueError:
+            pass
+        if not self.b_prev.get():
+            a.append("--no-preview")
+        if not self.b_notes.get():
+            a.append("--skip-notes")
+        if self.b_skip.get():
+            a.append("--skip-done")
+        a += ["--workers", self.b_workers.get().strip() or "1"]
+        return a
+
+    def _batch_ready(self):
+        if self.proc:
+            messagebox.showinfo("bigmip", f"Wait until '{self.what}' has finished (or Stop it).", parent=self.root)
+            return None
+        paths = list(self.batch_items.values())
+        if not paths:
+            messagebox.showinfo("bigmip", "Add a folder or images first.", parent=self.root)
+            return None
+        if self.notes_form and self.notes_form.dirty and self.image in paths and messagebox.askyesno(
+                "bigmip", "Save the histology notes of the open image first (so its MIP includes them)?",
+                parent=self.root):
+            self.notes_form.save()
+        for p in paths:
+            self.b_tree.set(p, "status", "waiting")
+            self.b_tree.item(p, tags=())
+        self.batch_pos, self.batch_log = None, None
+        return paths
+
+    def batch_start(self):
+        if not self.b_full.get() and not any(v.get() for v in self.b_ds.values()):
+            messagebox.showinfo("bigmip", "Tick at least one size to write (full size, or a smaller copy).",
+                                parent=self.root)
+            return
+        paths = self._batch_ready()
+        if not paths:
+            return
+        have = [p for p in paths if self.b_tree.set(p, "mip") == "yes"] if self.b_skip.get() else []
+        todo = [p for p in paths if p not in have]
+        no_notes = [p for p in todo if self.b_tree.set(p, "notes") in ("none", "sparse", "unreadable")]
+        if not todo:
+            messagebox.showinfo("bigmip", "Every image in the list already has a MIP. Untick 'Skip images that "
+                                          "already have a MIP' to make them again.", parent=self.root)
+            return
+        msg = f"Make MIPs of {len(todo)} image(s), one after the other"
+        msg += f", skipping {len(have)} that already have one." if have else "."
+        if no_notes and self.b_notes.get():
+            msg += (f"\n\n{len(no_notes)} of them have no or few histology notes (optional, but their MIPs then "
+                    "carry no record of the staining).")
+        if not messagebox.askyesno("bigmip", msg + "\n\nStart?", parent=self.root):
+            return
+        self.nb.select(self.tab_batch)
+        self.run_tool(["-m", "bigmip"] + self.batch_args(), "Batch MIPs")
+
+    def batch_reports(self):
+        paths = self._batch_ready()
+        if paths:
+            self.run_tool(["-m", "bigmip.metadata"] + paths, "Batch metadata reports")
+
+    def batch_open_log(self):
+        if self.batch_log and os.path.exists(self.batch_log):
+            open_path(self.batch_log)
+        else:
+            messagebox.showinfo("bigmip", "No batch log yet: it is written next to the images (bigmip_batch_... .csv) "
+                                          "when a batch runs.", parent=self.root)
+
+    def _batch_line(self, val):
+        """'@@batch i n state path' from a running batch: show where it is and how each image went."""
+        _, i, n, state, path = val.split(" ", 4)
+        self.batch_pos = (int(i), int(n))
+        p = self.batch_items.get(os.path.normcase(os.path.abspath(path)))
+        if not p:
+            return
+        words = {"running": "running...", "done": "done", "skipped": "skipped (has a MIP)", "failed": "FAILED (see log)",
+                 "stopped": "stopped"}
+        if self.what.startswith("Batch metadata"):
+            words["done"] = "report made"
+        self.b_tree.set(p, "status", words.get(state, state))
+        self.b_tree.item(p, tags=(state,) if state in ("done", "failed", "skipped") else ())
+        if state == "running":
+            self.b_tree.see(p)
+        if state == "done" and not self.what.startswith("Batch metadata"):
+            self.b_tree.set(p, "mip", "yes" if mip_files(p) else "")
+            self._batch_count()
+
+    def _batch_finished(self):
+        """(summary, stopped): how the batch went; images it never reached are marked."""
+        st = [self.b_tree.set(p, "status") for p in self.batch_items.values()]
+        done = sum(s in ("done", "report made") for s in st)
+        failed = sum(s.startswith("FAILED") for s in st)
+        skipped = sum(s.startswith("skipped") for s in st)
+        left = [p for p in self.batch_items.values() if self.b_tree.set(p, "status") in ("waiting", "running...")]
+        for p in left:
+            self.b_tree.set(p, "status", "not done (stopped)")
+        return f"{done} done, {skipped} skipped, {failed} failed" + (f", {len(left)} not done" if left else ""), \
+            bool(left)
+
     # ================================================================== image
     def choose_image(self):
         p = filedialog.askopenfilename(parent=self.root, title="Choose an image",
@@ -653,7 +919,8 @@ class App:
         if not os.path.isfile(p):
             messagebox.showerror("bigmip", f"File not found:\n{p}", parent=self.root)
             return
-        if self.proc:
+        batch = bool(self.proc) and self.what.startswith("Batch")      # a batch goes on while other images are opened
+        if self.proc and not batch:
             if not messagebox.askyesno("bigmip", f"'{self.what}' is still running for\n{self.image}\n\nStop it and "
                                                  "open the new file?", icon="warning", parent=self.root):
                 return
@@ -705,11 +972,12 @@ class App:
         self._build_channel_rows()
         self.rn_new.set(os.path.splitext(os.path.basename(p))[0])
         self.rn_tree.delete(*self.rn_tree.get_children())
-        self.prog.configure(value=0)
-        self.prog_label.configure(text="", foreground="")
-        self.log.configure(state="normal")
-        self.log.delete("1.0", "end")
-        self.log.configure(state="disabled")
+        if not batch:
+            self.prog.configure(value=0)
+            self.prog_label.configure(text="", foreground="")
+            self.log.configure(state="normal")
+            self.log.delete("1.0", "end")
+            self.log.configure(state="disabled")
         self._load_notes()
         self._zoom_reset()
         self.fiji_btn.configure(state="disabled")
@@ -884,8 +1152,15 @@ class App:
         self.outputs = []
         self.run_tool(["-m", "bigmip"] + self.mip_args(), "Making the MIP")
 
+    def _buttons(self, running):
+        for b in (self.go_btn, self.meta_btn, self.zoom_btn, self.batch_btn, self.batch_meta_btn):
+            b.configure(state="disabled" if running else "normal")
+        for b in (self.stop_btn, self.batch_stop_btn):
+            b.configure(state="normal" if running else "disabled")
+
     def run_tool(self, args, what):
         if self.proc:
+            messagebox.showinfo("bigmip", f"Wait until '{self.what}' has finished (or Stop it).", parent=self.root)
             return
         env = dict(os.environ, BIGMIP_GUI="1", PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
         here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))     # the jobs use this same bigmip,
@@ -901,9 +1176,7 @@ class App:
             messagebox.showerror("bigmip", f"Could not start Python:\n{e}", parent=self.root)
             return
         self.what = what
-        self.go_btn.configure(state="disabled")
-        self.meta_btn.configure(state="disabled")
-        self.stop_btn.configure(state="normal")
+        self._buttons(True)
         self.prog.configure(value=0)
         self.prog_label.configure(text=f"{what}...", foreground="")
 
@@ -922,8 +1195,7 @@ class App:
         """End the running MIP / report now and forget it (another file is being opened)."""
         kill_tree(self.proc)
         self.proc = None
-        self.go_btn.configure(state="normal")
-        self.stop_btn.configure(state="disabled")
+        self._buttons(False)
         self.prog_label.configure(text=f"{self.what}: {why}", foreground=RED)
 
     def _poll(self):
@@ -933,26 +1205,38 @@ class App:
                 if p is not self.proc:
                     continue
                 if kind == "line":
-                    if val.startswith("@@progress"):
+                    if val.startswith("@@batch"):
+                        self._batch_line(val)
+                        i, n = self.batch_pos
+                        self.prog.configure(value=0)
+                        self.prog_label.configure(text=f"image {i} of {n}: {os.path.basename(val.split(' ', 4)[4])}")
+                    elif val.startswith("@@progress"):
                         _, frac, el, left, label = val.split(" ", 4)
                         self.prog.configure(value=float(frac) * 1000)
                         t = lambda s: f"{int(s) // 60}:{int(s) % 60:02d}"  # noqa: E731
-                        self.prog_label.configure(text=f"{100 * float(frac):.0f}%   {label}   elapsed {t(el)}"
+                        where = (f"image {self.batch_pos[0]} of {self.batch_pos[1]}:   "
+                                 if self.what.startswith("Batch") and self.batch_pos else "")
+                        self.prog_label.configure(text=f"{where}{100 * float(frac):.0f}%   {label}   elapsed {t(el)}"
                                                        + (f"   left ~{t(left)}" if int(left) >= 0 else ""))
                     else:
                         self.log_line(val)
-                        if val.strip().startswith("wrote "):
+                        if val.strip().startswith("wrote ") and not self.what.startswith("Batch"):
                             self.outputs.append(val.strip()[6:])
+                        if val.startswith("[batch]") and "Log: " in val:
+                            self.batch_log = val.split("Log: ", 1)[1].strip()
                 else:
                     ok = val == 0
                     self.proc = None
-                    self.go_btn.configure(state="normal")
-                    self.meta_btn.configure(state="normal")
-                    self.stop_btn.configure(state="disabled")
+                    self._buttons(False)
                     if ok:
                         self.prog.configure(value=1000)
-                    self.prog_label.configure(text=f"{self.what}: {'done' if ok else 'stopped / failed (see log)'}",
-                                              foreground=GREEN if ok else RED)
+                    if self.what.startswith("Batch"):
+                        summary, stopped = self._batch_finished()
+                        self.prog_label.configure(text=f"{self.what}: {'stopped' if stopped else 'finished'}: "
+                                                       f"{summary}", foreground=GREEN if ok else RED)
+                    else:
+                        self.prog_label.configure(text=f"{self.what}: {'done' if ok else 'stopped / failed (see log)'}",
+                                                  foreground=GREEN if ok else RED)
                     if ok and self.what.startswith(("Making the MIP", "Making zoomed")):
                         self.fiji_btn.configure(state="normal")
                     if ok and self.what.startswith("Making zoomed"):       # made boxes become grey ones
@@ -961,7 +1245,8 @@ class App:
                         self.zoom_prev = self.zoom_prev or made
                         self._zoom_list()
                         self._zoom_draw()
-                    self._show_existing_report()             # every run remakes the report first
+                    if self.image:
+                        self._show_existing_report()         # every run remakes the report first
                     if ok and self.what.startswith("Making the metadata"):
                         self.refresh_badge()
         except queue.Empty:

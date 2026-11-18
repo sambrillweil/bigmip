@@ -388,17 +388,12 @@ def refresh(image, notes_path=None, meta=None):
             return [], f"the metadata report was not updated: {e}"
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(prog="bigmip-meta", description="Readable metadata report for an image (.ims in full; "
-                                                                 "TIFF: the basics).")
-    ap.add_argument("file")
-    ap.add_argument("-o", "--outdir", help="output folder (default: the image's own NAME_bigmip_output folder)")
-    ap.add_argument("--notes", help="histology notes file (default: NAME_histology.toml or histology.toml next to it)")
-    a = ap.parse_args(argv)
-    if not os.path.isfile(a.file):
-        raise SystemExit(f"file not found: {a.file}")
-    s, written = write_report(a.file, a.outdir, a.notes)
-    print(f"{os.path.basename(a.file)}")
+def report_one(file, outdir=None, notes=None):
+    """Make one report and print its summary (the command line)."""
+    if not os.path.isfile(file):
+        raise SystemExit(f"file not found: {file}")
+    s, written = write_report(file, outdir, notes)
+    print(f"{os.path.basename(file)}")
     for k, v in s["image"].items():
         if v:
             print(f"  {k:28s} {v}")
@@ -412,6 +407,29 @@ def main(argv=None):
     print(f"  histology notes: {s['histology_notes_file'] or 'none (create with: py -m bigmip.notes FILE)'}")
     for w in written:
         print(f"  wrote {w}")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="bigmip-meta", description="Readable metadata report for an image (.ims in full; "
+                                                                 "TIFF: the basics). Several images, a folder or a "
+                                                                 "wildcard: a report for each.")
+    ap.add_argument("files", nargs="+", metavar="FILE", help="image(s), folder(s) or wildcards")
+    ap.add_argument("-o", "--outdir", help="output folder (default: the image's own NAME_bigmip_output folder)")
+    ap.add_argument("--notes", help="histology notes file (default: NAME_histology.toml or histology.toml next to it)")
+    ap.add_argument("--recursive", action="store_true", help="folders: also the images in subfolders")
+    a = ap.parse_args(argv)
+    one = a.files[0]
+    if len(a.files) == 1 and not os.path.isdir(one) and not any(ch in one for ch in "*?["):
+        return report_one(one, a.outdir, a.notes)
+    from .batch import expand_inputs, run_batch
+    paths, problems = expand_inputs(a.files, a.recursive)
+    for pr in problems:
+        print(f"note: {pr}")
+    if not paths:
+        raise SystemExit("no images to report on")
+    counts, _ = run_batch(paths, lambda p: report_one(p, a.outdir, a.notes), "metadata_report", log_folder=a.outdir)
+    if counts["failed"]:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

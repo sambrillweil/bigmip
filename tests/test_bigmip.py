@@ -707,3 +707,95 @@ def test_app_zoom_command(tmp_path, tk_root):
     assert args[args.index("--zoom"):args.index("--zoom") + 6] == ["--zoom", "10.00", "20.00", "50.00", "25.00",
                                                                      "ONH"]
     assert "--level" not in args and "--downsample" not in args and "--level" in app.mip_args()
+
+
+def _batch_folder(tmp_path):
+    """A folder (with a space in its name) of 2 good .ims, a damaged one, a TIFF, an old MIP lying next to them and a
+    subfolder with one more image."""
+    d = tmp_path / "my data"
+    (d / "sub").mkdir(parents=True)
+    vol = synthetic_volume()
+    for name in ("a.ims", "b.ims", "sub/c.ims"):
+        write_ims(str(d / name), vol)
+    (d / "bad.ims").write_bytes(b"not an image")
+    write_ome_tiff(str(d / "t.ome.tif"), synthetic_volume(nc=3, nz=3, ny=64, nx=80))
+    (d / "a_MIP.tif").write_bytes(b"x")                                # made by an older bigmip: not an input
+    return d
+
+
+def test_batch_command_line(tmp_path):
+    from bigmip.batch import expand_inputs, mip_files
+    from bigmip.metadata import main as meta_main
+    d = _batch_folder(tmp_path)
+    found, problems = expand_inputs([str(d)])
+    assert [os.path.basename(p) for p in found] == ["a.ims", "b.ims", "bad.ims", "t.ome.tif"] and not problems
+    assert [os.path.basename(p) for p in expand_inputs([str(d / "*.ims")])[0]] == ["a.ims", "b.ims", "bad.ims"]
+    assert len(expand_inputs([str(d)], recursive=True)[0]) == 5
+    opts = ["--workers", "1", "--no-preview", "--skip-notes"]
+    with pytest.raises(SystemExit) as e:                                # the damaged image fails; the others are made
+        main([str(d)] + opts)
+    assert e.value.code == 1
+    assert mip_files(str(d / "a.ims")) and mip_files(str(d / "b.ims")) and mip_files(str(d / "t.ome.tif"))
+    assert (d / "a_bigmip_output" / "a_metadata.md").exists()          # each image's report too
+    import csv
+    logs = sorted(d.glob("bigmip_batch_mip_*.csv"))
+    rows = list(csv.DictReader(open(logs[-1], encoding="utf-8-sig")))
+    assert [(os.path.basename(r["image"]), r["result"]) for r in rows] == [
+        ("a.ims", "done"), ("b.ims", "done"), ("bad.ims", "failed"), ("t.ome.tif", "done")]
+    before = os.path.getmtime(mip_files(str(d / "a.ims"))[0])
+    lst = tmp_path / "list.txt"                                         # a list file, with the subfolder's image
+    lst.write_text(f"# images\n{d / 'a.ims'}\n\n{d / 'sub' / 'c.ims'}\n", encoding="utf-8")
+    main(["--list", str(lst), "--skip-done"] + opts)
+    assert os.path.getmtime(mip_files(str(d / "a.ims"))[0]) == before and mip_files(str(d / "sub" / "c.ims"))
+    with pytest.raises(SystemExit) as e:
+        main([str(d), "--zoom", "1", "1", "5", "5"])
+    assert "single file" in str(e.value.code)
+    with pytest.raises(SystemExit):                                     # reports of a whole folder
+        meta_main([str(d)])
+    assert (d / "b_bigmip_output" / "b_metadata.md").exists() and sorted(d.glob("bigmip_batch_metadata_report_*.csv"))
+    (d / "bigmip_output").mkdir()                                       # a MIP in the older shared folder counts too
+    (d / "bigmip_output" / "bad_MIP.tif").write_bytes(b"x")
+    assert mip_files(str(d / "bad.ims")) and len(expand_inputs([str(d)], recursive=True)[0]) == 5
+
+
+def test_app_batch(tmp_path, tk_root, monkeypatch):
+    import time
+    from bigmip import gui
+    from bigmip.batch import expand_inputs
+    d = _batch_folder(tmp_path)
+    paths = expand_inputs([str(d)])[0]
+    asked = []
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: asked.append(a[1]) or True)
+    monkeypatch.setattr(gui.messagebox, "showinfo", lambda *a, **k: asked.append(a[1]))
+    app = gui.App(tk_root)                                              # no image open: the batch works anyway
+    app.batch_add(paths)
+    app.batch_add(paths[:1])                                            # added twice: listed once
+    assert len(app.b_tree.get_children()) == 4 and app.b_tree.set(paths[0], "notes") == "none"
+    app.b_ds[4].set(True)
+    args = app.batch_args()
+    assert args[:4] == paths and args[args.index("--downsample") + 1:args.index("--downsample") + 3] == ["2", "4"]
+    assert "--skip-done" in args and "--workers" in args
+    app.batch_start()                                                   # the real thing, as a background run
+    t = time.time()
+    while app.proc and time.time() - t < 120:
+        tk_root.update()
+        time.sleep(0.05)
+    tk_root.update()
+    st = {os.path.basename(p): app.b_tree.set(p, "status") for p in paths}
+    assert st == {"a.ims": "done", "b.ims": "done", "bad.ims": "FAILED (see log)", "t.ome.tif": "done"}, st
+    assert app.b_tree.set(paths[0], "mip") == "yes" and "3 done, 0 skipped, 1 failed" in app.prog_label.cget("text")
+    assert app.batch_log and os.path.exists(app.batch_log) and "Make MIPs of 4 image(s)" in asked[0]
+    app.batch_start()                                                   # again: the 3 made are skipped
+    t = time.time()
+    while app.proc and time.time() - t < 120:
+        tk_root.update()
+        time.sleep(0.05)
+    tk_root.update()
+    assert "skipping 3 that already have one" in asked[-1]
+    assert [app.b_tree.set(p, "status") for p in paths].count("skipped (has a MIP)") == 3
+    app.proc, app.what = object(), "Batch MIPs"                         # a batch running: opening an image keeps it
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: pytest.fail("asked to stop the batch"))
+    app.log_line("batch output")
+    app.set_image(paths[0])
+    assert app.proc is not None and "batch output" in app.log.get("1.0", "end")
+    app.proc = None
